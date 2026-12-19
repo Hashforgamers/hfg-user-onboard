@@ -15,6 +15,13 @@ import os
 import time
 import uuid
 
+# Hash app endpoints that must not show the public demo cafes (services/demo_mode.py).
+PUBLIC_DEMO_HIDDEN_PATHS = (
+    r"^/api/vendor/\d+/extras", r"^/api/vendor/\d+/extraService", r"^/api/vendors/\d+/reviews",
+    r"^/api/reviews$",
+)
+
+
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
@@ -42,6 +49,12 @@ def create_app():
     app.register_blueprint(community_tournament_bp)
     # Signed server-to-server login for the website gateway (hfg-new-landing-page).
     app.register_blueprint(web_gateway_bp, url_prefix='/api')
+
+    # Public demo (demo.hashforgamers.com): demo tokens are read-only and the
+    # demo cafes are hidden from the Hash app's cafe extras and reviews.
+    from services.demo_mode import install_demo_guard, install_public_hide
+    install_public_hide(app, PUBLIC_DEMO_HIDDEN_PATHS)
+    install_demo_guard(app)
 
     def _is_public_cacheable_path(path: str) -> bool:
         return (

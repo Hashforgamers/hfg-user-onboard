@@ -2193,6 +2193,13 @@ def user_available_passes():
     available_passes_query = CafePass.query.filter(
         CafePass.is_active == True
     )
+    # Public demo cafes are never offered in the Hash app.
+    from services.demo_mode import demo_vendor_ids
+    _demo_ids = sorted(demo_vendor_ids())
+    if _demo_ids:
+        available_passes_query = available_passes_query.filter(
+            db.or_(CafePass.vendor_id.is_(None), CafePass.vendor_id.notin_(_demo_ids))
+        )
 
     # Apply type filter
     if pass_type_filter == 'vendor':
@@ -2363,7 +2370,8 @@ def pass_details(pass_id):
         return jsonify(cached), 200
 
     cafe_pass = CafePass.query.filter_by(id=pass_id, is_active=True).first()
-    if not cafe_pass:
+    from services.demo_mode import is_demo_vendor
+    if not cafe_pass or is_demo_vendor(cafe_pass.vendor_id):
         return jsonify({"message": "Pass not found"}), 404
 
     result = {
