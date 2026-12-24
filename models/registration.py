@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, ForeignKey, Numeric
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -19,6 +19,10 @@ class Registration(db.Model):
     checked_in_at = Column(DateTime(timezone=True))
     seed_number = Column(Integer)
     notes = Column(Text)
+    source = Column(String(16), default='online', server_default='online', nullable=False)  # online | walk_in
+    points = Column(Numeric(10, 2))  # points_table format
+    payment_reference = Column(String(80))
+    canceled_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     event = relationship('Event', back_populates='registrations')

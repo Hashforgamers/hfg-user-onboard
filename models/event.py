@@ -45,6 +45,18 @@ class Event(db.Model):
     qr_code_url = Column(Text)
     status = Column(String(24), default=EventStatus.DRAFT, nullable=False)
     visibility = Column(Boolean, default=True, nullable=False)
+    # Who pays for the prize. It never comes out of entry fees.
+    prize_source = Column(String(24), default="cafe", server_default="cafe", nullable=False)
+    sponsor_name = Column(String(120))
+    # Brands shown with the tournament: [{name, logo_url, url, presenter}], at most one presenter, which is first.
+    sponsors = Column(JSONB, default=list, server_default="[]", nullable=False)
+    prize_breakdown = Column(JSONB, default=list, server_default="[]", nullable=False)
+    # 'at_cafe' (staff collect it) or 'online' (payment gateway, older tournaments).
+    payment_mode = Column(String(24), default="online", server_default="online", nullable=False)
+    # When the cafe accepted the notice about charging a fee on a tournament with a prize.
+    fee_prize_ack_at = Column(DateTime(timezone=True))
+    cancel_reason = Column(Text)
+    canceled_at = Column(DateTime(timezone=True))
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
