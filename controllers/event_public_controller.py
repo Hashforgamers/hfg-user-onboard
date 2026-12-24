@@ -1,10 +1,11 @@
 from flask import Blueprint, current_app, request, jsonify
-from sqlalchemy import func, text
+from sqlalchemy import text
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from db.extensions import db
 from models.event import Event
-from models.team import Team
+from services.cafe_tournaments import FLAG_SQL
+from services.demo_mode import not_demo_sql
 from services.security import decode_user, extract_bearer_token
 import jwt
 import time
@@ -39,6 +40,67 @@ def _optional_request_user_id():
         return None
 
 
+def forget_event(event_id):
+    """Entries changed: the next read of this tournament and of the lists is fresh (in this process)."""
+    marks = (f"event:{event_id}:", f"leaderboard:{event_id}:", "public:")
+    for key in list(_EVENT_PUBLIC_CACHE):
+        if key.startswith(marks):
+            _EVENT_PUBLIC_CACHE.pop(key, None)
+
+
+def cafe_names(vendor_ids):
+    """{vendor_id: name shown to gamers}"""
+    ids = [int(v) for v in vendor_ids if v is not None]
+    if not ids:
+        return {}
+    rows = db.session.execute(
+        text("SELECT id, COALESCE(NULLIF(trim(display_name), ''), cafe_name) AS name FROM vendors WHERE id = ANY(:ids)"),
+        {"ids": ids}).all()
+    return {int(r[0]): r[1] for r in rows}
+
+
+def _entry_fields(r):
+    """Extra fields for cafe tournaments. max_players, players_count, team_mode and hosted_by are the
+    names the Hash app already reads."""
+    taken, team_size = int(r["entries"] or 0), int(r["max_team_size"] or r["team_size"] or 1)
+    teams = r["capacity_team"]
+    left = max(0, int(teams) - taken) if teams else None
+    return {
+        "hosted_by": r["hosted_by"],
+        "team_mode": "Solo" if team_size == 1 else "Team",
+        "max_players": int(teams) * team_size if teams else r["capacity_player"],
+        "players_count": min(int(r["players"] or 0), int(teams) * team_size) if teams else int(r["players"] or 0),
+        "registration_deadline": r["registration_deadline"].isoformat() if r["registration_deadline"] else None,
+        "capacity_team": teams,
+        "entries_count": taken,
+        "spots_left": left,
+        "registration_open": bool(r["entries_open"]) and left != 0,
+        "payment_mode": r["payment_mode"],
+        "prize_source": r["prize_source"],
+        "sponsor_name": r["sponsor_name"],
+        "sponsors": r["sponsors"] or [],
+        "prize_breakdown": r["prize_breakdown"] or [],
+    }
+
+
+_CAFE_COLUMNS = """
+            COALESCE(NULLIF(trim(v.display_name), ''), v.cafe_name) AS hosted_by,
+            e.capacity_team, e.capacity_player, e.max_team_size, e.registration_deadline,
+            e.payment_mode, e.prize_source, e.sponsor_name, e.sponsors, e.prize_breakdown,
+            (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status <> 'canceled')::int AS entries,
+            (SELECT COALESCE(SUM(GREATEST(1, (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id)
+                                            + jsonb_array_length(t.guest_players))), 0)
+             FROM registrations r JOIN teams t ON t.id = r.team_id
+             WHERE r.event_id = e.id AND r.status <> 'canceled')::int AS players,
+            (e.status = 'published' AND now() < LEAST(e.start_at, COALESCE(e.registration_deadline, e.start_at))
+             AND NOT EXISTS (SELECT 1 FROM tournament_matches m WHERE m.event_id = e.id)) AS entries_open"""
+_CAFE_KEYS = ("hosted_by", "capacity_team", "capacity_player", "max_team_size", "registration_deadline", "payment_mode",
+              "prize_source", "sponsor_name", "sponsors", "prize_breakdown", "entries", "players", "entries_open")
+_CAFE_TYPES = {"capacity_team": "integer", "capacity_player": "integer", "max_team_size": "integer",
+               "registration_deadline": "timestamptz", "prize_breakdown": "jsonb", "sponsors": "jsonb", "entries": "integer",
+               "players": "integer", "entries_open": "boolean"}
+
+
 def _event_flag(start_at, end_at):
     """
     Compute display flag in IST — not UTC, not server time.
@@ -67,9 +129,11 @@ def list_public_events():
     Query params:
       ?vendor_id=14   (optional — filter by vendor)
       ?flag=live      (optional — filter by flag: live | upcoming | completed)
+      ?source=cafe    (optional — only tournaments hosted by cafes)
     """
     vendor_id = request.args.get("vendor_id", type=int)
     flag_filter = (request.args.get("flag") or "").strip().lower()
+    source_filter = (request.args.get("source") or "").strip().lower()  # source=cafe leaves out player-hosted ones
     limit = request.args.get("limit", default=30, type=int)
     if limit <= 0 or limit > 100:
         return jsonify({"error": "limit must be between 1 and 100"}), 400
@@ -78,13 +142,13 @@ def list_public_events():
 
     viewer_user_id = _optional_request_user_id()
     cache_ttl_sec = 60
-    cache_key = f"public:{vendor_id}:{flag_filter}:{limit}:viewer:{viewer_user_id or 'anonymous'}"
+    cache_key = f"public:{vendor_id}:{flag_filter}:{source_filter == 'cafe'}:{limit}:viewer:{viewer_user_id or 'anonymous'}"
     now_ts = time.time()
     cached = _EVENT_PUBLIC_CACHE.get(cache_key)
     if cached and cached["expires_at"] > now_ts:
         return jsonify(cached["payload"]), 200
 
-    cafe_sql = """
+    cafe_sql = f"""
         SELECT
             'cafe' AS source,
             e.id,
@@ -106,28 +170,23 @@ def list_public_events():
             e.map_pool,
             e.veto_mode,
             e.banner_image_url,
-            CASE
-                WHEN now() < e.start_at THEN 'upcoming'
-                WHEN now() BETWEEN e.start_at AND e.end_at THEN 'live'
-                ELSE 'completed'
-            END AS flag
+            {FLAG_SQL} AS flag,
+            {_CAFE_COLUMNS}
         FROM events e
+        JOIN vendors v ON v.id = e.vendor_id
         WHERE e.visibility = true
-          AND e.status IN ('published', 'ongoing')
+          -- finished ones stay visible for a while, so players can see the results
+          AND (e.status IN ('published', 'ongoing') OR (e.status = 'completed' AND e.end_at > now() - interval '90 days'))
           AND (:vendor_id IS NULL OR e.vendor_id = :vendor_id)
+          AND {not_demo_sql('e.vendor_id')}
     """
     if flag_filter:
-        cafe_sql += """
-          AND (
-            CASE
-                WHEN now() < e.start_at THEN 'upcoming'
-                WHEN now() BETWEEN e.start_at AND e.end_at THEN 'live'
-                ELSE 'completed'
-            END = :flag_filter
-          )
+        cafe_sql += f"""
+          AND ({FLAG_SQL}) = :flag_filter
         """
 
-    community_sql = """
+    community_blanks = ", ".join(f"NULL::{_CAFE_TYPES.get(key, 'text')} AS {key}" for key in _CAFE_KEYS)
+    community_sql = f"""
         SELECT
             'community' AS source,
             ct.id,
@@ -157,12 +216,14 @@ def list_public_events():
                 WHEN now() < ct.tournament_start_at THEN 'upcoming'
                 WHEN now() BETWEEN ct.tournament_start_at AND COALESCE(ct.tournament_end_at, ct.tournament_start_at) THEN 'live'
                 ELSE 'completed'
-            END AS flag
+            END AS flag,
+            {community_blanks}
         FROM community_tournaments ct
         LEFT JOIN community_file_assets cfa ON cfa.id = ct.banner_asset_id
         WHERE ct.visibility = true
           AND ct.status IN ('published', 'registration_open', 'registration_closed', 'live', 'completed')
           AND :vendor_id IS NULL
+          AND :source IS DISTINCT FROM 'cafe'
     """
     if flag_filter:
         community_sql += """
@@ -183,13 +244,15 @@ def list_public_events():
             UNION ALL
             {community_sql}
         ) public_events
-        ORDER BY start_at ASC
+        -- live, then the next ones, then the latest finished ones, so old results never push out new entries
+        ORDER BY CASE flag WHEN 'live' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END,
+                 CASE WHEN flag <> 'completed' THEN start_at END ASC, start_at DESC
         LIMIT :limit
     """
 
     rows = db.session.execute(
         text(sql),
-        {"vendor_id": vendor_id, "flag_filter": flag_filter or None, "limit": limit}
+        {"vendor_id": vendor_id, "flag_filter": flag_filter or None, "limit": limit, "source": source_filter or None}
     ).mappings().all()
 
     payload = [
@@ -221,6 +284,7 @@ def list_public_events():
             "veto_mode": r["veto_mode"],
             "banner_image_url": r["banner_image_url"],
             "flag": r["flag"],
+            **(_entry_fields(r) if r["source"] == "cafe" else {}),
         }
         for r in rows
     ]
@@ -307,6 +371,21 @@ def get_public_gamer_profile(user_id):
     }), 200
 
 
+def _public_teams(event_id):
+    """Entered teams: names only, never contact details."""
+    rows = db.session.execute(text("""
+        SELECT t.id, t.team_name, r.seed_number, r.points, r.status, w.rank
+        FROM registrations r JOIN teams t ON t.id = r.team_id
+        LEFT JOIN winners w ON w.event_id = r.event_id AND w.team_id = r.team_id
+        WHERE r.event_id = :event_id AND r.status <> 'canceled'
+        ORDER BY w.rank NULLS LAST, r.points DESC NULLS LAST, r.seed_number NULLS LAST, r.created_at
+    """), {"event_id": str(event_id)}).mappings().all()
+    return [{"id": str(r["id"]), "name": r["team_name"], "seed": r["seed_number"], "rank": r["rank"] or index,
+             "final_rank": r["rank"], "points": float(r["points"]) if r["points"] is not None else 0,
+             "confirmed": r["status"] == "confirmed"}
+            for index, r in enumerate(rows, start=1)]
+
+
 @event_public_bp.get("/events/<uuid:event_id>")
 def get_event(event_id):
     """
@@ -314,14 +393,14 @@ def get_event(event_id):
     Returns full event info including team count and flag.
     """
     viewer_user_id = _optional_request_user_id()
-    cache_ttl_sec = 60
+    cache_ttl_sec = 15
     cache_key = f"event:{event_id}:viewer:{viewer_user_id or 'anonymous'}"
     now_ts = time.time()
     cached = _EVENT_PUBLIC_CACHE.get(cache_key)
     if cached and cached["expires_at"] > now_ts:
         return jsonify(cached["payload"]), 200
 
-    row = db.session.execute(text("""
+    row = db.session.execute(text(f"""
         SELECT
             e.id,
             e.vendor_id,
@@ -342,27 +421,16 @@ def get_event(event_id):
             e.check_in_ends_at,
             e.map_pool,
             e.veto_mode,
-            e.capacity_team,
-            e.capacity_player,
             e.min_team_size,
-            e.max_team_size,
             e.allow_solo,
             e.allow_individual,
-            e.registration_deadline,
             e.banner_image_url,
-            COALESCE(tc.team_count, 0) AS team_count,
-            CASE
-                WHEN now() < e.start_at THEN 'upcoming'
-                WHEN now() BETWEEN e.start_at AND e.end_at THEN 'live'
-                ELSE 'completed'
-            END AS flag
+            e.status, e.cancel_reason,
+            {FLAG_SQL} AS flag,
+            {_CAFE_COLUMNS}
         FROM events e
-        LEFT JOIN (
-            SELECT event_id, COUNT(*)::int AS team_count
-            FROM teams
-            GROUP BY event_id
-        ) tc ON tc.event_id = e.id
-        WHERE e.id = :event_id AND e.visibility = true
+        JOIN vendors v ON v.id = e.vendor_id
+        WHERE e.id = :event_id AND e.visibility = true AND e.status <> 'draft'
         LIMIT 1
     """), {"event_id": str(event_id)}).mappings().first()
     if not row:
@@ -458,10 +526,15 @@ def get_event(event_id):
         "allow_solo": row["allow_solo"],
         "allow_individual": row["allow_individual"],
         "registration_deadline": row["registration_deadline"].isoformat() if row["registration_deadline"] else None,
-        "team_count": int(row["team_count"] or 0),
+        "team_count": int((row["entries"] if source == "cafe" else row["team_count"]) or 0),
         "banner_image_url": row["banner_image_url"],
         "flag": row["flag"],
     }
+    if source == "cafe":
+        # Entries, the bracket and a cancel change on the day; other workers and the cafe dashboard cannot clear this copy.
+        cache_ttl_sec = 2
+        payload.update(_entry_fields(row))
+        payload.update(canceled=row["status"] == "canceled", cancel_reason=row["cancel_reason"], teams=_public_teams(event_id))
     if len(_EVENT_PUBLIC_CACHE) >= _EVENT_PUBLIC_CACHE_MAX_SIZE:
         _EVENT_PUBLIC_CACHE.pop(next(iter(_EVENT_PUBLIC_CACHE)))
     _EVENT_PUBLIC_CACHE[cache_key] = {"payload": payload, "expires_at": now_ts + cache_ttl_sec}
@@ -489,7 +562,7 @@ def get_event_leaderboard(event_id):
     if cached and cached["expires_at"] > now_ts:
         return jsonify(cached["payload"]), 200
 
-    e = Event.query.filter_by(id=event_id, visibility=True).first()
+    e = Event.query.filter(Event.id == event_id, Event.visibility.is_(True), Event.status != "draft").first()
     if not e:
         community_tournament = db.session.execute(
             text("""
@@ -681,7 +754,7 @@ def get_event_provisional_results(event_id):
     if cached and cached["expires_at"] > now_ts:
         return jsonify(cached["payload"]), 200
 
-    e = Event.query.filter_by(id=event_id, visibility=True).first()
+    e = Event.query.filter(Event.id == event_id, Event.visibility.is_(True), Event.status != "draft").first()
     if not e:
         community_tournament = db.session.execute(
             text("""

@@ -6,11 +6,13 @@ from db.extensions import db
 from models.event import Event
 from models.team import Team
 from models.teamMember import TeamMember
-from models.registration import Registration
 from models.tournamentMatch import TournamentMatch, MatchStatus
 from models.matchResultSubmission import MatchResultSubmission
 from models.matchDispute import MatchDispute
 from models.mapVetoAction import MapVetoAction
+from controllers.event_participation_controller import _acting_user
+from services import cafe_tournaments as rules
+from services.cafe_tournaments import EntryError
 
 
 tournament_engine_bp = Blueprint("tournament_engine", __name__, url_prefix="/api")
@@ -27,6 +29,16 @@ def _now():
     return datetime.now(timezone.utc)
 
 
+def _open_match(event_id, match_id):
+    """Locked, and only while it can still change. A decided match is corrected by the cafe, because a
+    later match may already depend on it."""
+    event = rules.lock_event(event_id)
+    match = TournamentMatch.query.filter_by(id=match_id, event_id=event_id).with_for_update().first_or_404()
+    if event.status in {"completed", "canceled"} or match.winner_team_id:
+        raise EntryError("match_closed", "This match already has a result. Ask the cafe to change it.")
+    return match
+
+
 def _team_name_map(team_ids):
     if not team_ids:
         return {}
@@ -34,9 +46,24 @@ def _team_name_map(team_ids):
     return {str(team.id): team.team_name for team in teams}
 
 
-def _match_payload(match):
-    team_ids = [tid for tid in [match.team_a_id, match.team_b_id, match.winner_team_id] if tid]
-    names = _team_name_map(team_ids)
+def _scores(match_ids):
+    if not match_ids:
+        return {}
+    rows = (
+        db.session.query(MatchResultSubmission.match_id, MatchResultSubmission.team_a_score, MatchResultSubmission.team_b_score)
+        .filter(MatchResultSubmission.match_id.in_(match_ids), MatchResultSubmission.status == "accepted")
+        .order_by(MatchResultSubmission.created_at.asc())
+        .all()
+    )
+    return {row[0]: (row[1], row[2]) for row in rows}
+
+
+def _match_payload(match, names=None, scores=None):
+    if names is None:
+        names = _team_name_map([tid for tid in [match.team_a_id, match.team_b_id, match.winner_team_id] if tid])
+    if scores is None:
+        scores = _scores([match.id])
+    a_score, b_score = scores.get(match.id, (None, None)) if match.winner_team_id else (None, None)
     return {
         "id": str(match.id),
         "event_id": str(match.event_id),
@@ -49,11 +76,14 @@ def _match_payload(match):
         "team_b_name": names.get(str(match.team_b_id)) if match.team_b_id else None,
         "winner_team_id": str(match.winner_team_id) if match.winner_team_id else None,
         "winner_team_name": names.get(str(match.winner_team_id)) if match.winner_team_id else None,
+        "team_a_score": a_score,
+        "team_b_score": b_score,
+        "is_bye": match.round_number == 1 and bool(match.team_a_id) != bool(match.team_b_id),
         "scheduled_at": match.scheduled_at.isoformat() if match.scheduled_at else None,
         "lobby_instructions": match.lobby_instructions,
         "map_name": match.map_name,
         "server_region": match.server_region,
-        "admin_notes": match.admin_notes,
+        "admin_notes": None,  # written by cafe staff for themselves; this endpoint is public
         "map_pool": match.map_pool or [],
         "veto_mode": match.veto_mode,
         "team_a_captain_confirmed_at": match.team_a_captain_confirmed_at.isoformat() if match.team_a_captain_confirmed_at else None,
@@ -73,6 +103,8 @@ def _ensure_captain(team_id, user_id):
 
 
 def _build_lobby_instructions(event, match):
+    if (event.game or "").lower() != "valorant":
+        return "Go to the front desk when your match is called. Staff will give you your stations."
     region = match.server_region or event.server or event.region or "Organizer selected"
     map_text = match.map_name or "Map veto/admin selection pending"
     return (
@@ -102,26 +134,28 @@ def _advance_winner(event, match, winner_team_id):
 
 @tournament_engine_bp.get("/events/<uuid:event_id>/matches")
 def list_event_matches(event_id):
-    Event.query.filter_by(id=event_id, visibility=True).first_or_404()
+    Event.query.filter(Event.id == event_id, Event.visibility.is_(True), Event.status != "draft").first_or_404()
     matches = (
         TournamentMatch.query
         .filter_by(event_id=event_id)
         .order_by(TournamentMatch.round_number.asc(), TournamentMatch.match_number.asc())
         .all()
     )
-    return jsonify([_match_payload(match) for match in matches]), 200
+    names = _team_name_map({tid for m in matches for tid in (m.team_a_id, m.team_b_id) if tid})
+    scores = _scores([m.id for m in matches])
+    return jsonify([_match_payload(match, names, scores) for match in matches]), 200
 
 
 @tournament_engine_bp.post("/events/<uuid:event_id>/teams/<uuid:team_id>/check-in")
 def check_in_team(event_id, team_id):
-    body = _body()
-    user_id = body.get("user_id")
+    user_id = _acting_user(_body())
     if user_id is None:
         return jsonify({"error": "user_id required"}), 400
+    event = rules.lock_event(event_id)
     if not _ensure_team_member(team_id, user_id):
         return jsonify({"error": "only team members can check in"}), 403
-    reg = Registration.query.filter_by(event_id=event_id, team_id=team_id).first_or_404()
-    reg.checked_in_at = _now()
+    team = Team.query.filter_by(id=team_id, event_id=event.id).first_or_404()
+    reg = rules.check_in(event, team)
     db.session.commit()
     return jsonify({"ok": True, "checked_in_at": reg.checked_in_at.isoformat()}), 200
 
@@ -129,13 +163,13 @@ def check_in_team(event_id, team_id):
 @tournament_engine_bp.post("/events/<uuid:event_id>/matches/<uuid:match_id>/confirm")
 def confirm_match(event_id, match_id):
     body = _body()
-    user_id = body.get("user_id")
+    user_id = _acting_user(body)
     team_id = body.get("team_id")
     if user_id is None or not team_id:
         return jsonify({"error": "user_id and team_id required"}), 400
     if not _ensure_captain(team_id, user_id):
         return jsonify({"error": "only team captains can confirm"}), 403
-    match = TournamentMatch.query.filter_by(id=match_id, event_id=event_id).first_or_404()
+    match = _open_match(event_id, match_id)
     if str(team_id) == str(match.team_a_id):
         match.team_a_captain_confirmed_at = _now()
     elif str(team_id) == str(match.team_b_id):
@@ -151,7 +185,7 @@ def confirm_match(event_id, match_id):
 @tournament_engine_bp.post("/events/<uuid:event_id>/matches/<uuid:match_id>/result-submissions")
 def submit_match_result(event_id, match_id):
     body = _body()
-    user_id = body.get("user_id")
+    user_id = _acting_user(body)
     team_id = body.get("team_id")
     winner_team_id = body.get("winner_team_id")
     if user_id is None or not team_id:
@@ -159,7 +193,7 @@ def submit_match_result(event_id, match_id):
     if not _ensure_captain(team_id, user_id):
         return jsonify({"error": "only team captains can submit results"}), 403
     event = Event.query.filter_by(id=event_id, visibility=True).first_or_404()
-    match = TournamentMatch.query.filter_by(id=match_id, event_id=event_id).first_or_404()
+    match = _open_match(event_id, match_id)
     if str(team_id) not in {str(match.team_a_id), str(match.team_b_id)}:
         return jsonify({"error": "team_id must be one of the match teams"}), 400
     if winner_team_id and str(winner_team_id) not in {str(match.team_a_id), str(match.team_b_id)}:
@@ -206,13 +240,13 @@ def submit_match_result(event_id, match_id):
 @tournament_engine_bp.post("/events/<uuid:event_id>/matches/<uuid:match_id>/disputes")
 def open_match_dispute(event_id, match_id):
     body = _body()
-    user_id = body.get("user_id")
+    user_id = _acting_user(body)
     team_id = body.get("team_id")
     if user_id is None or not team_id:
         return jsonify({"error": "user_id and team_id required"}), 400
     if not _ensure_team_member(team_id, user_id):
         return jsonify({"error": "only match team members can dispute"}), 403
-    match = TournamentMatch.query.filter_by(id=match_id, event_id=event_id).first_or_404()
+    match = _open_match(event_id, match_id)
     if str(team_id) not in {str(match.team_a_id), str(match.team_b_id)}:
         return jsonify({"error": "team_id must be one of the match teams"}), 400
     match.status = MatchStatus.DISPUTED
@@ -230,7 +264,7 @@ def open_match_dispute(event_id, match_id):
 @tournament_engine_bp.post("/events/<uuid:event_id>/matches/<uuid:match_id>/veto")
 def add_map_veto(event_id, match_id):
     body = _body()
-    user_id = body.get("user_id")
+    user_id = _acting_user(body)
     team_id = body.get("team_id")
     map_name = body.get("map_name")
     action = body.get("action", "ban")
@@ -241,7 +275,7 @@ def add_map_veto(event_id, match_id):
     if not _ensure_captain(team_id, user_id):
         return jsonify({"error": "only team captains can veto maps"}), 403
     event = Event.query.filter_by(id=event_id, visibility=True).first_or_404()
-    match = TournamentMatch.query.filter_by(id=match_id, event_id=event_id).first_or_404()
+    match = _open_match(event_id, match_id)
     if str(team_id) not in {str(match.team_a_id), str(match.team_b_id)}:
         return jsonify({"error": "team_id must be one of the match teams"}), 400
     pool = match.map_pool or event.map_pool or DEFAULT_VALORANT_MAP_POOL

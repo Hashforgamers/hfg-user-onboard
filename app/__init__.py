@@ -4,6 +4,7 @@ from controllers.user_controller import user_blueprint
 from controllers.review_controller import review_blueprint
 from controllers.event_public_controller import event_public_bp
 from controllers.event_participation_controller import event_participation_bp
+from controllers.cafe_tournament_controller import cafe_tournament_bp
 from controllers.tournament_engine_controller import tournament_engine_bp
 from controllers.community_tournament_controller import community_tournament_bp
 from controllers.web_gateway_controller import web_gateway_bp
@@ -46,6 +47,7 @@ def create_app():
     app.register_blueprint(event_public_bp)
     app.register_blueprint(event_participation_bp)
     app.register_blueprint(tournament_engine_bp)
+    app.register_blueprint(cafe_tournament_bp)
     app.register_blueprint(community_tournament_bp)
     # Signed server-to-server login for the website gateway (hfg-new-landing-page).
     app.register_blueprint(web_gateway_bp, url_prefix='/api')

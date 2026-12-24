@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify
-from sqlalchemy import func, text
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -10,6 +10,7 @@ import logging
 import os
 import time
 import uuid
+from types import SimpleNamespace
 from db.extensions import db
 from models.event import Event
 from models.team import Team
@@ -44,6 +45,9 @@ from services.payment_service import (
     verify_webhook,
 )
 from services.firebase_service import send_notification
+from controllers.event_public_controller import _optional_request_user_id, cafe_names, forget_event
+from services import cafe_tournaments as rules
+from services.cafe_tournaments import EntryError
 
 
 event_participation_bp = Blueprint("event_participation", __name__, url_prefix="/api")
@@ -61,11 +65,70 @@ def _uuid_or_none(value):
         return None
 
 
-def _mark_registration_payment(reg, status):
-    reg.payment_status = "paid" if status == "succeeded" else "failed"
-    reg.status = "confirmed" if status == "succeeded" else "pending"
-    _invalidate_participation_cache(event_id=reg.event_id, team_id=reg.team_id)
+def _acting_user(body, key="user_id"):
+    """The player making the change. A signed-in player can only act as themselves."""
+    raw = body.get(key)
+    try:
+        claimed = int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        raise EntryError(f"{key} must be an integer", "Sign in again and retry.", 400)
+    signed_in = _optional_request_user_id()
+    if signed_in is None:
+        if rules.auth_required():
+            raise EntryError("sign_in_required", "Sign in to continue.", 401)
+        return claimed
+    if claimed is not None and claimed != signed_in:
+        raise EntryError("user_mismatch", "You can only do this for your own account.", 403)
+    return signed_in
+
+
+def _commit(event_id, team_id=None):
     db.session.commit()
+    _invalidate_participation_cache(event_id=event_id, team_id=team_id)
+    forget_event(event_id)
+
+
+def _apply_cafe_webhook(reg, status, details):
+    """Only a captured payment for the right amount confirms, and nothing undoes a payment: Razorpay
+    also reports failed first attempts and other events for the same order, in any order."""
+    event = Event.query.filter_by(id=reg.event_id).with_for_update().first()
+    db.session.refresh(reg, with_for_update=True)
+    if status == "succeeded":
+        try:
+            rules.record_payment(reg, event, details.get("payment_id"), details.get("amount"), details.get("currency"))
+        except EntryError as exc:
+            db.session.rollback()
+            logger.error("cafe webhook not applied registration_id=%s reason=%s", reg.id, exc.code)
+            return
+    elif reg.payment_status == "pending" and details.get("event_type") == "payment.failed":
+        reg.payment_status = "failed"
+    _commit(reg.event_id, reg.team_id)
+
+
+def _verify_cafe_payment(reg, body):
+    event = Event.query.filter_by(id=reg.event_id).with_for_update().first()
+    team = Team.query.filter_by(id=reg.team_id).first()
+    db.session.refresh(reg, with_for_update=True)
+    if reg.payment_status != "paid":
+        try:
+            # The current app pays an order made for the player before the entry exists; the website and
+            # newer clients pay the order made for the entry. Both are checked against Razorpay.
+            details = verify_tournament_payment(body, event.registration_fee, event.currency or "INR",
+                                                expected_registration_id=reg.id, expected_user_id=team.created_by_user)
+            rules.record_payment(reg, event, details.get("payment_id"), details.get("amount"), details.get("currency"))
+        except (ValueError, EntryError) as exc:
+            db.session.rollback()
+            logger.warning("cafe payment verify failed registration_id=%s error=%s", reg.id, exc)
+            return jsonify({"error": "payment verification failed", "message": str(exc)}), 400
+        except Exception:
+            db.session.rollback()
+            logger.exception("cafe payment verify unavailable registration_id=%s", reg.id)
+            return jsonify({"error": "payment verification unavailable"}), 503
+        _commit(reg.event_id, reg.team_id)
+    return jsonify({
+        "success": True, "ok": True, "registration_id": str(reg.id), "team_id": str(reg.team_id),
+        "payment_status": reg.payment_status, "status": reg.status, "source": "cafe",
+    }), 200
 
 
 def _payment_reference(body):
@@ -108,6 +171,10 @@ def _legacy_community_tournament_payload(tournament):
     }
 
 
+def row_event(row):
+    return SimpleNamespace(status=row["event_status"], start_at=row["start_at"], end_at=row["end_at"])
+
+
 def _legacy_cafe_tournament_payload(row):
     return {
         "id": str(row["event_id"]),
@@ -116,7 +183,7 @@ def _legacy_cafe_tournament_payload(row):
         "title": row["event_title"],
         "description": row["event_description"],
         "status": row["event_status"],
-        "flag": _event_flag(row["start_at"], row["end_at"]),
+        "flag": rules.flag(row_event(row)),
         "start_at": _iso(row["start_at"]),
         "end_at": _iso(row["end_at"]),
         "registration_deadline": _iso(row["registration_deadline"]),
@@ -138,6 +205,7 @@ def _legacy_cafe_tournament_payload(row):
 
 
 def _event_flag(start_at, end_at):
+    """Community tournaments. Cafe tournaments use rules.flag, which knows about late finishes."""
     now = datetime.now(IST)
     start = start_at.astimezone(IST) if start_at.tzinfo else start_at.replace(tzinfo=IST)
     end = end_at.astimezone(IST) if end_at.tzinfo else end_at.replace(tzinfo=IST)
@@ -283,60 +351,66 @@ def _legacy_community_registrations(user_id, event_id=None):
 @event_participation_bp.post("/events/<uuid:event_id>/teams")
 def create_team(event_id):
     body = _body()
-    uid = body.get("user_id")
+    uid = _acting_user(body)
     if uid is None:
         return jsonify({"error": "user_id required"}), 400
-    e = Event.query.filter_by(id=event_id, visibility=True).first()
-    if not e:
-        community_response = _legacy_community_registration_response(event_id, body)
+    if not Event.query.filter_by(id=event_id, visibility=True).first():
+        community_response = _legacy_community_registration_response(event_id, {**body, "user_id": uid})
         if community_response:
             return community_response
         return jsonify({"error": "event_not_found", "event_id": str(event_id)}), 404
-    if e.status != "published":
-        return jsonify({"error": "event_registration_not_open", "message": "Teams can only be created while the event is published."}), 409
-    name = body.get("name")
-    is_individual = bool(body.get("is_individual", False))
-    if not name:
+    if not body.get("name"):
         return jsonify({"error": "name required"}), 400
-    if is_individual and e.max_team_size != 1:
-        return jsonify({"error": "event is not solo format"}), 400
-
-    # Use teamname everywhere instead of name if this matches the DB schema
-    t = Team(
-        event_id=e.id,
-        team_name=name,
-        created_by_user=int(uid),
-        is_individual=is_individual
-    )
-    db.session.add(t)
-    db.session.flush()
-    db.session.add(TeamMember(team_id=t.id, user_id=int(uid), role="captain"))
+    e = rules.lock_event(event_id)
+    name = rules.clean_name(body["name"], 120)
+    current = rules.team_of(e.id, uid)
+    if current:
+        # The app sends this again when registration or payment failed half way.
+        if rules.role_of(current.id, uid) == "captain" and current.team_name.lower() == name.lower():
+            return jsonify({"team_id": str(current.id), "name": current.team_name, "already_created": True}), 200
+        return jsonify({"error": "already_in_team", "message": f"You are already in {current.team_name} for this tournament.",
+                        "team_id": str(current.id)}), 409
+    rules.require_open(e)
+    t = rules.add_team(e, uid, name, individual=bool(body.get("is_individual", False)))
     try:
-        db.session.commit()
+        _commit(e.id, t.id)
     except IntegrityError:
         db.session.rollback()
         return jsonify({"error": "team name already exists"}), 409
-    _invalidate_participation_cache(event_id=e.id, team_id=t.id)
     return jsonify({"team_id": str(t.id), "name": t.team_name}), 201
+
+
+@event_participation_bp.patch("/events/<uuid:event_id>/teams/<uuid:team_id>")
+def rename_team(event_id, team_id):
+    """Captain only. Body: { "name": "New name" }"""
+    body = _body()
+    uid = _acting_user(body)
+    if uid is None:
+        return jsonify({"error": "user_id required"}), 400
+    e = rules.lock_event(event_id)
+    t = Team.query.filter_by(id=team_id, event_id=e.id).first_or_404()
+    if rules.role_of(t.id, uid) != "captain":
+        return jsonify({"error": "only captain can rename the team"}), 403
+    if e.status in {"completed", "canceled"}:
+        return jsonify({"error": "event_over", "message": "This tournament is over."}), 409
+    name = rules.clean_name(body.get("name"), 120)
+    if rules.name_taken(e, name, t.id):
+        return jsonify({"error": "team name already exists"}), 409
+    t.team_name = name
+    _commit(e.id, t.id)
+    return jsonify({"ok": True, "team_id": str(t.id), "name": t.team_name, "team_name": t.team_name}), 200
+
 
 @event_participation_bp.post("/events/<uuid:event_id>/teams/<uuid:team_id>/join")
 def join_team(event_id, team_id):
     body = _body()
-    uid = body.get("user_id")
+    uid = _acting_user(body)
     if uid is None:
         return jsonify({"error": "user_id required"}), 400
 
-    e = Event.query.filter_by(id=event_id, visibility=True).first_or_404()
-    # Row lock serializes join attempts per team, reducing race under concurrency.
-    t = Team.query.filter_by(id=team_id, event_id=e.id).with_for_update().first_or_404()
-
-    size = db.session.query(func.count(TeamMember.user_id)).filter_by(team_id=team_id).scalar() or 0
-    if t.is_individual or e.max_team_size == 1:
-        return jsonify({"error": "individual team cannot accept members"}), 400
-    if e.max_team_size and size >= e.max_team_size:
-        return jsonify({"error": f"max team size {e.max_team_size} reached"}), 400
-
-    db.session.add(TeamMember(team_id=team_id, user_id=int(uid), role="member"))
+    e = rules.lock_event(event_id)
+    t = Team.query.filter_by(id=team_id, event_id=e.id).first_or_404()
+    rules.join_team(e, t, uid)
 
     # Persist notification in backend first (source of truth), then send FCM.
     notification = None
@@ -359,6 +433,7 @@ def join_team(event_id, team_id):
         db.session.rollback()
         return jsonify({"error": "already joined"}), 409
     _invalidate_participation_cache(event_id=e.id, team_id=t.id)
+    forget_event(e.id)
 
     if notification is not None:
         tokens = [r[0] for r in db.session.query(FCMToken.token).filter(FCMToken.user_id == notification.user_id).all() if r and r[0]]
@@ -380,7 +455,7 @@ def join_team(event_id, team_id):
 @event_participation_bp.post("/events/<uuid:event_id>/teams/<uuid:team_id>/invite")
 def invite_user_to_team(event_id, team_id):
     body = _body()
-    inviter_user_id = body.get("inviter_user_id")
+    inviter_user_id = _acting_user(body, "inviter_user_id")
     invited_user_id = body.get("invited_user_id")
 
     if inviter_user_id is None or invited_user_id is None:
@@ -462,14 +537,14 @@ def invite_user_to_team(event_id, team_id):
 @event_participation_bp.post("/events/<uuid:event_id>/teams/<uuid:team_id>/invites/<uuid:invite_id>/respond")
 def respond_team_invite(event_id, team_id, invite_id):
     body = _body()
-    user_id = body.get("user_id")
+    user_id = _acting_user(body)
     action = (body.get("action") or "").strip().lower()
 
     if user_id is None or action not in {"accept", "reject"}:
         return jsonify({"error": "user_id and valid action(accept|reject) required"}), 400
     user_id = int(user_id)
 
-    e = Event.query.filter_by(id=event_id, visibility=True).first_or_404()
+    e = rules.lock_event(event_id)
     t = Team.query.filter_by(id=team_id, event_id=e.id).with_for_update().first_or_404()
 
     invite = TeamInvite.query.filter_by(
@@ -487,15 +562,8 @@ def respond_team_invite(event_id, team_id, invite_id):
     invitee_name = db.session.query(User.name).filter(User.id == invite.invited_user_id).scalar() or "User"
 
     if action == "accept":
-        size = db.session.query(func.count(TeamMember.user_id)).filter_by(team_id=team_id).scalar() or 0
-        if t.is_individual or e.max_team_size == 1:
-            return jsonify({"error": "individual team cannot accept members"}), 400
-        if e.max_team_size and size >= e.max_team_size:
-            return jsonify({"error": f"max team size {e.max_team_size} reached"}), 400
-
-        already_member = TeamMember.query.filter_by(team_id=team_id, user_id=user_id).first()
-        if not already_member:
-            db.session.add(TeamMember(team_id=team_id, user_id=user_id, role="member"))
+        if not TeamMember.query.filter_by(team_id=team_id, user_id=user_id).first():
+            rules.join_team(e, t, user_id)
         invite.status = "accepted"
 
         inviter_notification = Notification(
@@ -507,8 +575,7 @@ def respond_team_invite(event_id, team_id, invite_id):
             is_read=False,
         )
         db.session.add(inviter_notification)
-        db.session.commit()
-        _invalidate_participation_cache(event_id=e.id, team_id=t.id)
+        _commit(e.id, t.id)
 
         _push_notification_for_user(
             user_id=invite.inviter_user_id,
@@ -569,18 +636,16 @@ def respond_team_invite(event_id, team_id, invite_id):
 @event_participation_bp.delete("/events/<uuid:event_id>/teams/<uuid:team_id>/leave")
 def leave_team(event_id, team_id):
     body = _body()
-    uid = body.get("user_id")
+    uid = _acting_user(body)
     if uid is None:
         return jsonify({"error": "user_id required"}), 400
 
-    Event.query.filter_by(id=event_id, visibility=True).first_or_404()
-    tm = TeamMember.query.filter_by(team_id=team_id, user_id=int(uid)).first()
-    if not tm:
+    e = rules.lock_event(event_id)
+    t = Team.query.filter_by(id=team_id, event_id=e.id).first()
+    if not t:
         return jsonify({"error": "not a member"}), 404
-
-    db.session.delete(tm)
-    db.session.commit()
-    _invalidate_participation_cache(event_id=event_id, team_id=team_id)
+    rules.leave(e, t, uid)
+    _commit(event_id, team_id)
 
     return jsonify({"ok": True}), 200
 
@@ -593,7 +658,7 @@ def force_remove_team_member(event_id, team_id, target_user_id):
       { "user_id": <captain_user_id> }
     """
     body = _body()
-    requester_user_id = body.get("user_id")
+    requester_user_id = _acting_user(body)
     if requester_user_id is None:
         return jsonify({"error": "user_id required"}), 400
 
@@ -681,79 +746,52 @@ def force_remove_team_member(event_id, team_id, target_user_id):
 @event_participation_bp.post("/events/<uuid:event_id>/register")
 def register_team(event_id):
     body = _body()
-    uid = body.get("user_id")
-    team_id = body.get("team_id")
+    uid = _acting_user(body)
+    team_id = _uuid_or_none(body.get("team_id"))
     if uid is None or not team_id:
         return jsonify({"error": "user_id and team_id required"}), 400
 
-    e = Event.query.filter_by(id=event_id, visibility=True).first()
-    if not e:
-        community_response = _legacy_community_registration_response(event_id, body)
+    if not Event.query.filter_by(id=event_id, visibility=True).first():
+        community_response = _legacy_community_registration_response(event_id, {**body, "user_id": uid})
         if community_response:
             return community_response
         return jsonify({"error": "event_not_found", "event_id": str(event_id)}), 404
-    if e.status != "published":
-        return jsonify({"error": "event_registration_not_open", "message": "Registration is no longer open for this event."}), 409
-    t = Team.query.filter_by(id=team_id, event_id=e.id).with_for_update().first_or_404()
-
-    is_member = TeamMember.query.filter_by(team_id=team_id, user_id=int(uid)).first() is not None
-    if not is_member:
+    e = rules.lock_event(event_id)
+    t = Team.query.filter_by(id=team_id, event_id=e.id).first_or_404()
+    if not rules.role_of(t.id, uid):
         return jsonify({"error": "only team member can register"}), 403
 
-    counts = db.session.execute(text("""
-        SELECT
-            (SELECT COUNT(*)::int FROM teams WHERE event_id = :event_id) AS team_count,
-            (SELECT COUNT(*)::int FROM team_members tm
-                JOIN teams t ON t.id = tm.team_id
-                WHERE t.event_id = :event_id) AS player_count
-    """), {"event_id": str(e.id)}).mappings().first()
-    team_count = int((counts or {}).get("team_count") or 0)
-    player_count = int((counts or {}).get("player_count") or 0)
-    if e.capacity_team and team_count >= e.capacity_team:
-        return jsonify({"error": "team capacity reached"}), 409
-
-    cap_player = getattr(e, "capacity_player", None)
-    if cap_player and player_count >= cap_player:
-        return jsonify({"error": "player capacity reached"}), 409
-
-    reg = Registration(
-        event_id=e.id,
-        team_id=team_id,
-        contact_name=body.get("contact_name"),
-        contact_phone=body.get("contact_phone"),
-        contact_email=body.get("contact_email"),
-        waiver_signed=bool(body.get("waiver_signed", False)),
-        payment_status="pending" if (e.registration_fee or 0) > 0 else "paid",
-        status="pending" if (e.registration_fee or 0) > 0 else "confirmed"
-    )
-
-    db.session.add(reg)
-    db.session.commit()
-
-    # Include team name in registration response
-    if (e.registration_fee or 0) > 0:
-        intent = create_payment_intent(
-            amount=float(e.registration_fee),
-            currency=e.currency or "INR",
-            metadata={
-                "event_id": str(e.id),
-                "registration_id": str(reg.id),
-                "team_id": str(team_id),
-                "user_id": int(uid)
-            }
-        )
-        return jsonify({
-            "registration_id": str(reg.id),
-            "team_name": t.team_name,
-            "payment_required": True,
-            "payment": intent
-        }), 201
-
-    return jsonify({
+    # Sending it again returns the same entry, so a retry never makes a second one.
+    reg, created = rules.register(e, t, body)
+    _commit(e.id, t.id)
+    payload = {
         "registration_id": str(reg.id),
+        "team_id": str(t.id),
         "team_name": t.team_name,
-        "payment_required": False
-    }), 201
+        "status": reg.status,
+        "payment_status": reg.payment_status,
+        "payment_required": False,
+        "already_registered": not created,
+    }
+    fee = float(e.registration_fee or 0)
+    if fee <= 0 or reg.payment_status == "paid":
+        return jsonify(payload), 201 if created else 200
+    if e.payment_mode == "at_cafe":
+        payload.update(pay_at_cafe=True, amount_due=fee, currency=e.currency or "INR")
+        return jsonify(payload), 201 if created else 200
+    try:
+        intent = create_payment_intent(
+            amount=fee,
+            currency=e.currency or "INR",
+            metadata={"event_id": str(e.id), "registration_id": str(reg.id), "team_id": str(t.id), "user_id": uid},
+        )
+    except Exception:
+        logger.exception("cafe tournament payment order failed registration_id=%s", reg.id)
+        return jsonify({**payload, "payment_required": True, "payment": None,
+                        "error": "payment_intent_unavailable",
+                        "message": "You are entered, but the payment could not start. Try again."}), 503
+    payload.update(payment_required=True, payment=intent)
+    return jsonify(payload), 201 if created else 200
 
 
 @event_participation_bp.post("/payments/intent")
@@ -787,6 +825,10 @@ def make_payment_intent():
     event = Event.query.filter_by(id=cafe_registration.event_id).first()
     if not event or float(event.registration_fee or 0) <= 0:
         return jsonify({"error": "payment is not required for this registration"}), 409
+    if cafe_registration.payment_status == "paid" or cafe_registration.status == "canceled":
+        return jsonify({"error": "payment is not required for this registration"}), 409
+    if event.payment_mode == "at_cafe":
+        return jsonify({"error": "pay_at_cafe", "message": "Pay the entry fee at the cafe."}), 409
     trusted_metadata = {
         "event_id": str(event.id),
         "registration_id": str(cafe_registration.id),
@@ -817,7 +859,7 @@ def payment_webhook():
     cafe_registration_id = _uuid_or_none(reg_id)
     reg = Registration.query.filter_by(id=cafe_registration_id).first() if cafe_registration_id else None
     if reg:
-        _mark_registration_payment(reg, status)
+        _apply_cafe_webhook(reg, status, webhook_details or {})
         return jsonify({"ok": True, "registration_id": str(reg.id), "payment_status": reg.payment_status, "status": reg.status, "source": "cafe"}), 200
 
     # Razorpay may redeliver events and can send a capture before the app has
@@ -1022,6 +1064,13 @@ def verify_payment():
             "data": community_registration.to_dict(),
         }), 200
 
+    # registration_id, or the team id that the current app sends in its place
+    cafe_registration = Registration.query.filter(
+        (Registration.id == community_registration_uuid) | (Registration.team_id == community_registration_uuid)
+    ).order_by(Registration.created_at.desc()).first() if community_registration_uuid else None
+    if cafe_registration:
+        return _verify_cafe_payment(cafe_registration, body)
+
     ok, reg_id, status = verify_payment_success(body)
     if not ok:
         logger.warning(
@@ -1033,21 +1082,9 @@ def verify_payment():
         )
         return jsonify({"error": "payment verification failed"}), 400
 
-    cafe_registration_id = _uuid_or_none(reg_id)
-    reg = Registration.query.filter_by(id=cafe_registration_id).first() if cafe_registration_id else None
     community_registration_id = _uuid_or_none(reg_id)
     if not community_registration_id:
         return jsonify({"error": "registration not found"}), 404
-    if reg:
-        _mark_registration_payment(reg, status)
-        return jsonify({
-            "success": True,
-            "ok": True,
-            "registration_id": str(reg.id),
-            "payment_status": reg.payment_status,
-            "status": reg.status,
-            "source": "cafe",
-        }), 200
     try:
         community_registration = record_community_registration_payment(community_registration_id, status, _payment_reference(body))
     except CommunityValidationError as exc:
@@ -1267,7 +1304,8 @@ def get_user_joined_tournaments(user_id):
         .join(Event, Event.id == Team.event_id)
         .filter(
             TeamMember.user_id == user_id,
-            Event.visibility == True
+            Event.visibility == True,
+            Event.status != "draft",
         )
         .order_by(Event.start_at.asc(), TeamMember.joined_at.asc())
         .all()
@@ -1289,9 +1327,10 @@ def get_user_joined_tournaments(user_id):
         if reg.team_id not in latest_reg_by_team:
             latest_reg_by_team[reg.team_id] = reg
 
+    names = cafe_names({event.vendor_id for _, _, event in rows})
     grouped_map = {"live": {}, "upcoming": {}, "completed": {}}
     for tm, team, event in rows:
-        flag = _event_flag(event.start_at, event.end_at)
+        flag = rules.flag(event)
         reg = latest_reg_by_team.get(team.id)
 
         event_key = str(event.id)
@@ -1317,6 +1356,9 @@ def get_user_joined_tournaments(user_id):
                 "veto_mode": event.veto_mode,
                 "banner_image_url": event.banner_image_url,
                 "flag": flag,
+                "canceled": event.status == "canceled",
+                "hosted_by": names.get(event.vendor_id),
+                "payment_mode": event.payment_mode,
                 "teams": []
             }
 
