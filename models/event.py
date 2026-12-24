@@ -15,7 +15,16 @@ class EventStatus:
 class Event(db.Model):
     __tablename__ = 'events'
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    vendor_id = Column(BigInteger, ForeignKey('vendors.id', ondelete='CASCADE'), nullable=False, index=True)
+    # A tournament belongs to a cafe (vendor_id) or to a verified esports organizer (organizer_id), never both.
+    vendor_id = Column(BigInteger, ForeignKey('vendors.id', ondelete='CASCADE'), nullable=True, index=True)
+    organizer_id = Column(BigInteger)
+    venue_type = Column(String(16), default="venue", server_default="venue", nullable=False)  # venue | online
+    venue = Column(String(300))
+    stream_url = Column(Text)
+    discord_url = Column(Text)
+    entry_approval = Column(Boolean, default=False, server_default="false", nullable=False)
+    # {placement: [points for 1st, 2nd, ...], kill: points}; empty for cafe tournaments.
+    points_system = Column(JSONB)
     title = Column(String(200), nullable=False)
     description = Column(Text)
     start_at = Column(DateTime(timezone=True), nullable=False)

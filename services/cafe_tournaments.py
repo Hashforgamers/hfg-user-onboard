@@ -1,4 +1,4 @@
-"""Rules for entering a cafe-hosted tournament, shared by the app endpoints and the website.
+"""Rules for entering a tournament hosted by a cafe or a verified esports organizer, shared by the app endpoints and the website.
 
 One tournament row is locked for every change to its entries. hfg-dashboard takes the same lock when
 staff add a walk-in or make the bracket, so the last place can never be given out twice.
@@ -16,6 +16,7 @@ from models.team import Team
 from models.teamMember import TeamMember
 from models.tournamentMatch import TournamentMatch
 from models.user import User
+from services import organizer_tournaments
 
 # Same as hfg-dashboard event_service.OVERRUN: brackets run late.
 OVERRUN_HOURS = 12
@@ -69,7 +70,18 @@ def active(event_id):
 
 
 def has_bracket(event_id):
-    return db.session.query(TournamentMatch.id).filter_by(event_id=event_id).first() is not None
+    """The bracket is made or the groups are drawn: the list of teams is fixed."""
+    return (db.session.query(TournamentMatch.id).filter_by(event_id=event_id).first() is not None
+            or organizer_tournaments.has_stages(event_id))
+
+
+def host(event):
+    return "organizer" if event.organizer_id else "cafe"
+
+
+def removed(event):
+    return EntryError("entry_canceled", "The organizer did not accept this entry." if event.organizer_id
+                      else "The cafe removed this entry. Ask at the counter.")
 
 
 def closes_at(event):
@@ -82,6 +94,8 @@ def closed_reason(event, taken=None):
     if event.status == "canceled":
         return "event_canceled", "This tournament was canceled."
     if event.status != "published" or not event.visibility:
+        return "event_registration_not_open", "Registration is not open for this tournament."
+    if event.organizer_id and not organizer_tournaments.is_verified(event.organizer_id):
         return "event_registration_not_open", "Registration is not open for this tournament."
     if now() >= closes_at(event):
         return "registration_closed", "Registration has closed."
@@ -98,7 +112,7 @@ def require_open(event, skip_capacity=False):
     if reason:
         raise EntryError(*reason)
     if has_bracket(event.id):
-        raise EntryError("registration_closed", "The bracket is already made.")
+        raise EntryError("registration_closed", "The teams are already drawn." if event.organizer_id else "The bracket is already made.")
 
 
 def lock_event(event_id):
@@ -170,7 +184,7 @@ def join_team(event, team, user_id):
                          "You are already in this team." if same else f"You are already in {current.team_name} for this tournament.")
     reg = registration_of(event.id, team.id)
     if reg and reg.status == "canceled":
-        raise EntryError("entry_canceled", "The cafe removed this team.")
+        raise EntryError("entry_canceled", f"The {host(event)} removed this team.")
     guests = list(team.guest_players or [])
     size = member_count(team.id)
     if event.max_team_size and size >= event.max_team_size:
@@ -194,7 +208,7 @@ def register(event, team, contact=None):
     reg = registration_of(event.id, team.id)
     if reg:
         if reg.status == "canceled":
-            raise EntryError("entry_canceled", "The cafe removed this entry. Ask at the counter.")
+            raise removed(event)
         return reg, False
     require_open(event)
     if event.capacity_player and not event.capacity_team:
@@ -211,7 +225,7 @@ def register(event, team, contact=None):
         contact_phone=phone,
         contact_email=str(contact.get("contact_email") or "").strip()[:120] or None,
         waiver_signed=bool(contact.get("waiver_signed", False)),
-        payment_status="pending" if fee else "paid", status="pending" if fee else "confirmed")
+        payment_status="pending" if fee else "paid", status="pending" if fee or event.entry_approval else "confirmed")
     db.session.add(reg)
     db.session.flush()
     return reg, True
@@ -225,15 +239,15 @@ def leave(event, team, user_id):
     if event.status in {"completed", "canceled"}:
         raise EntryError("event_over", "This tournament is over.")
     if has_bracket(event.id):
-        raise EntryError("bracket_made", "The bracket is already made. Tell the cafe if you cannot play.")
+        raise EntryError("bracket_made", f"The bracket is already made. Tell the {host(event)} if you cannot play.")
     rest = (TeamMember.query.filter(TeamMember.team_id == team.id, TeamMember.user_id != int(user_id))
             .order_by(TeamMember.joined_at.asc()).all())
     reg = registration_of(event.id, team.id)
     if reg and reg.status == "canceled":
-        raise EntryError("entry_canceled", "The cafe removed this entry.")
+        raise EntryError("entry_canceled", f"The {host(event)} removed this entry.")
     if not rest:
         if reg and reg.payment_status == "paid" and (event.registration_fee or 0) > 0:
-            raise EntryError("entry_paid", "You have paid for this entry. Ask the cafe to cancel it.")
+            raise EntryError("entry_paid", f"You have paid for this entry. Ask the {host(event)} to cancel it.")
         db.session.delete(team)  # its registration and members go with it
         return True
     db.session.delete(member)
@@ -255,8 +269,10 @@ def check_in(event, team):
     if not opens or now() < opens:
         raise EntryError("check_in_not_open", "Check-in is not open yet.")
     if closes and now() >= closes:
-        raise EntryError("check_in_closed", "Check-in has closed. Go to the counter.")
+        raise EntryError("check_in_closed", "Check-in has closed. " + ("Tell the organizer." if event.organizer_id else "Go to the counter."))
     if reg.status != "confirmed":
+        if event.organizer_id:
+            raise EntryError("not_confirmed", "The organizer has not confirmed your entry yet.")
         raise EntryError("payment_pending", "Pay the entry fee at the cafe to check in.")
     reg.checked_in_at = now()
     return reg

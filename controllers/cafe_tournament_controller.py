@@ -1,4 +1,4 @@
-"""One-step entry to a cafe tournament for a signed-in player (Hash website, and the app when it moves
+"""One-step entry to a tournament of a cafe or an esports organizer for a signed-in player (Hash website, and the app when it moves
 off the older create-team-then-register calls). Everything is about the player in the token."""
 from flask import Blueprint, g, jsonify, request
 from sqlalchemy.exc import IntegrityError
@@ -8,7 +8,7 @@ from models.event import Event
 from models.team import Team
 from models.teamMember import TeamMember
 from models.user import User
-from services import cafe_tournaments as rules
+from services import cafe_tournaments as rules, organizer_tournaments
 from services.cafe_tournaments import EntryError
 from services.security import auth_required_self
 
@@ -62,6 +62,7 @@ def entry_payload(event, team, user_id):
         "players": [{"user_id": u.id, "name": u.name or u.game_username or "Player", "role": m.role} for m, u in members],
         "guest_players": team.guest_players or [],
         "open_seats": max(0, (event.max_team_size or 1) - len(members)),
+        **(organizer_tournaments.my_play(event, team, reg, role) if event.organizer_id else {}),
     }}
 
 
@@ -97,12 +98,12 @@ def enter(event_id):
     created = False
     reg = rules.registration_of(event.id, team.id) if team else None
     if reg and reg.status == "canceled":
-        raise EntryError("entry_canceled", "The cafe removed this entry. Ask at the counter.")
+        raise rules.removed(event)
     if not reg:
         rules.require_open(event)
         digits = "".join(ch for ch in str(body.get("contact_phone") or "") if ch.isdigit())
         if not 10 <= len(digits) <= 15:
-            raise EntryError("invalid_phone", "Enter a phone number the cafe can call.", 400, "contact_phone")
+            raise EntryError("invalid_phone", f"Enter a phone number the {rules.host(event)} can call.", 400, "contact_phone")
         if not team:
             guests = body.get("players") or []
             if not isinstance(guests, list):
@@ -155,16 +156,47 @@ def join(event_id):
     return jsonify(entry_payload(event, team, g.auth_user_id)), 201
 
 
+@cafe_tournament_bp.post("/events/<uuid:event_id>/entry/prize-received")
+@auth_required_self(decrypt_user=True)
+def prize_received(event_id):
+    """The captain of a winning team confirms that the organizer's prize arrived."""
+    event = _event(event_id)
+    team = _my_team(event)
+    if rules.role_of(team.id, g.auth_user_id) != "captain":
+        raise EntryError("not_captain", "Only the captain can confirm the prize.", 403)
+    if not event.organizer_id or not organizer_tournaments.confirm_prize(event.id, team.id):
+        raise EntryError("prize_not_paid", "The organizer has not marked this prize as paid yet.")
+    _commit(event.id, team.id)
+    return jsonify(entry_payload(event, team, g.auth_user_id)), 200
+
+
+@cafe_tournament_bp.get("/organizers")
+def list_organizers():
+    return jsonify(organizer_tournaments.profiles()), 200
+
+
+@cafe_tournament_bp.get("/organizers/<slug>")
+def get_organizer(slug):
+    found = organizer_tournaments.profiles(slug)
+    if not found:
+        raise EntryError("organizer_not_found", "This organizer is not on Hash.", 404)
+    return jsonify(found[0]), 200
+
+
 @cafe_tournament_bp.get("/me/tournaments")
 @auth_required_self(decrypt_user=True)
 def my_tournaments():
-    """Cafe tournaments this player entered: the next ones first, then the latest finished ones."""
+    """Cafe tournaments this player entered: the next ones first, then the latest finished ones.
+    ?include=organizer adds those of esports organizers, for clients that can show them."""
     from controllers.event_public_controller import cafe_names
+    everything = request.args.get("include") == "organizer"
     rows = (db.session.query(Event, Team).join(Team, Team.event_id == Event.id)
             .join(TeamMember, TeamMember.team_id == Team.id)
-            .filter(TeamMember.user_id == g.auth_user_id, Event.visibility.is_(True), Event.status != "draft")
+            .filter(TeamMember.user_id == g.auth_user_id, Event.visibility.is_(True), Event.status != "draft",
+                    True if everything else Event.organizer_id.is_(None))
             .order_by(Event.start_at.desc()).limit(50).all())
     names = cafe_names({event.vendor_id for event, _ in rows})
+    organizers = organizer_tournaments.names({event.organizer_id for event, _ in rows})
     out = []
     for event, team in rows:
         reg = rules.registration_of(event.id, team.id)
@@ -172,7 +204,8 @@ def my_tournaments():
             continue
         out.append({"id": str(event.id), "title": event.title, "game": event.game, "flag": rules.flag(event),
                     "canceled": event.status == "canceled", "start_at": event.start_at.isoformat(),
-                    "vendor_id": event.vendor_id, "hosted_by": names.get(event.vendor_id),
+                    "source": "organizer" if event.organizer_id else "cafe", "vendor_id": event.vendor_id,
+                    "hosted_by": organizers.get(event.organizer_id) if event.organizer_id else names.get(event.vendor_id),
                     "team_name": team.team_name, "status": reg.status, "payment_status": reg.payment_status,
                     "payment_due": float(event.registration_fee or 0) if reg.payment_status != "paid" else 0,
                     "checked_in_at": reg.checked_in_at.isoformat() if reg.checked_in_at else None})
