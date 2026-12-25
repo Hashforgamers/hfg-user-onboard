@@ -114,7 +114,7 @@ def public_details(event_id):
 
 
 def _host_site():
-    return os.getenv("ORGANIZER_URL", "https://hash-tournament.vercel.app").rstrip("/")
+    return os.getenv("ORGANIZER_URL", "https://host.hashforgamers.com").rstrip("/")
 
 
 def entry_url(registration_id):
