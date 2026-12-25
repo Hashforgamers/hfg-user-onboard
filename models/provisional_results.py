@@ -12,7 +12,7 @@ class ProvisionalResults(db.Model):
     event_id = Column(UUID(as_uuid=True), nullable=False)
     team_id = Column(UUID(as_uuid=True), nullable=False)
     proposed_rank = Column(Integer, nullable=False)
-    submitted_by_vendor = Column(Integer, nullable=False)
+    submitted_by_vendor = Column(Integer)  # empty for esports organizers
 
     # Timestamps
     published_at = Column(

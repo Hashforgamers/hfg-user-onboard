@@ -35,7 +35,7 @@ def _open_match(event_id, match_id):
     event = rules.lock_event(event_id)
     match = TournamentMatch.query.filter_by(id=match_id, event_id=event_id).with_for_update().first_or_404()
     if event.status in {"completed", "canceled"} or match.winner_team_id:
-        raise EntryError("match_closed", "This match already has a result. Ask the cafe to change it.")
+        raise EntryError("match_closed", f"This match already has a result. Ask the {rules.host(event)} to change it.")
     return match
 
 
@@ -102,7 +102,34 @@ def _ensure_captain(team_id, user_id):
     return TeamMember.query.filter_by(team_id=team_id, user_id=int(user_id), role="captain").first() is not None
 
 
+def _score(value):
+    if value in (None, ""):
+        return None
+    try:
+        score = int(value)
+    except (TypeError, ValueError):
+        score = -1
+    if not 0 <= score <= 9999:
+        raise EntryError("invalid_score", "Scores must be whole numbers.", 400, "score")
+    return score
+
+
+def _proof(event, value):
+    """A link the organizer will open, so only https."""
+    if not event.organizer_id:
+        return value
+    link = str(value or "").strip()
+    if link and (len(link) > 1000 or not link.startswith("https://") or any(c.isspace() or c in '<>"' for c in link)):
+        raise EntryError("invalid_link", "The proof must be a link that starts with https://", 400, "screenshot_url")
+    return link or None
+
+
 def _build_lobby_instructions(event, match):
+    if event.organizer_id and event.venue_type == "online":
+        return ("The organizer posts the room ID and password on this page before the match. "
+                "Afterwards both captains report the score here.")
+    if event.organizer_id:
+        return "Go to the match desk when your match is called."
     if (event.game or "").lower() != "valorant":
         return "Go to the front desk when your match is called. Staff will give you your stations."
     region = match.server_region or event.server or event.region or "Organizer selected"
@@ -205,10 +232,10 @@ def submit_match_result(event_id, match_id):
         team_id=team_id,
         submitted_by_user=int(user_id),
         winner_team_id=winner_team_id,
-        team_a_score=body.get("team_a_score"),
-        team_b_score=body.get("team_b_score"),
-        screenshot_url=body.get("screenshot_url"),
-        notes=body.get("notes"),
+        team_a_score=_score(body.get("team_a_score")),
+        team_b_score=_score(body.get("team_b_score")),
+        screenshot_url=_proof(event, body.get("screenshot_url")),
+        notes=str(body.get("notes") or "").strip()[:500] or None,
     )
     db.session.add(submission)
     prior = (
@@ -221,6 +248,8 @@ def submit_match_result(event_id, match_id):
     if prior and prior.winner_team_id and winner_team_id and str(prior.winner_team_id) == str(winner_team_id):
         prior.status = "accepted"
         submission.status = "accepted"
+        # Both captains agree now, so an earlier mismatch is settled.
+        MatchDispute.query.filter_by(match_id=match.id, status="open").update({"status": "resolved", "resolved_at": _now()})
         _advance_winner(event, match, winner_team_id)
     elif prior and prior.winner_team_id and winner_team_id and str(prior.winner_team_id) != str(winner_team_id):
         match.status = MatchStatus.DISPUTED
@@ -255,7 +284,7 @@ def open_match_dispute(event_id, match_id):
         match_id=match.id,
         opened_by_user=int(user_id),
         team_id=team_id,
-        reason=body.get("reason"),
+        reason=str(body.get("reason") or "").strip()[:500] or None,
     ))
     db.session.commit()
     return jsonify(_match_payload(match)), 201

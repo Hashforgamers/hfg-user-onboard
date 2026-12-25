@@ -776,8 +776,8 @@ def register_team(event_id):
     fee = float(e.registration_fee or 0)
     if fee <= 0 or reg.payment_status == "paid":
         return jsonify(payload), 201 if created else 200
-    if e.payment_mode == "at_cafe":
-        payload.update(pay_at_cafe=True, amount_due=fee, currency=e.currency or "INR")
+    if e.payment_mode in {"at_cafe", "organizer"}:  # the host collects it; Hash takes no payment
+        payload.update(pay_at_cafe=e.payment_mode == "at_cafe", amount_due=fee, currency=e.currency or "INR")
         return jsonify(payload), 201 if created else 200
     try:
         intent = create_payment_intent(
@@ -827,6 +827,8 @@ def make_payment_intent():
         return jsonify({"error": "payment is not required for this registration"}), 409
     if cafe_registration.payment_status == "paid" or cafe_registration.status == "canceled":
         return jsonify({"error": "payment is not required for this registration"}), 409
+    if event.payment_mode == "organizer":
+        return jsonify({"error": "pay_to_organizer", "message": "Pay the entry fee to the organizer."}), 409
     if event.payment_mode == "at_cafe":
         return jsonify({"error": "pay_at_cafe", "message": "Pay the entry fee at the cafe."}), 409
     trusted_metadata = {
@@ -1306,6 +1308,7 @@ def get_user_joined_tournaments(user_id):
             TeamMember.user_id == user_id,
             Event.visibility == True,
             Event.status != "draft",
+            Event.organizer_id.is_(None),  # the released app cannot show these; see /api/me/tournaments
         )
         .order_by(Event.start_at.asc(), TeamMember.joined_at.asc())
         .all()

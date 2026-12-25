@@ -8,6 +8,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import jwt
 import pytest
@@ -54,8 +55,14 @@ def world(tmp_path_factory):
         db.metadata.create_all(engine, tables=wanted)
         with engine.begin() as c:
             for stmt in ("CREATE TABLE IF NOT EXISTS winners(id uuid DEFAULT gen_random_uuid(), event_id uuid, team_id uuid, rank int)",
+                         "CREATE TABLE IF NOT EXISTS provisional_results(id uuid DEFAULT gen_random_uuid(), event_id uuid, team_id uuid,"
+                         " proposed_rank int, submitted_by_vendor bigint NOT NULL, submitted_at timestamptz DEFAULT now())",
                          "INSERT INTO vendors(id,cafe_name,display_name,owner_name) VALUES (1,'Registered Pvt Ltd','One Cafe','o'),(41,'Demo',NULL,'o')"):
                 c.execute(text(stmt))
+        with engine.connect() as c:
+            migration = Path(__file__).parent / "fixtures/20261227_esports_organizers.sql"  # copy of hfg-dashboard/sql
+            c.exec_driver_sql(migration.read_text().replace("%", "%%"))
+            c.commit()
         from models.user import User
         for n in range(1, 40):
             db.session.add(User(id=n, fid=f"f{n}", name=f"Player {n}", game_username=f"gamer{n}"))
