@@ -50,7 +50,7 @@ def world(tmp_path_factory):
     with app.app_context():
         engine = db.engine
         wanted = [t for n, t in db.metadata.tables.items() if n.startswith("community_") or n in {
-            "users", "vendors", "events", "teams", "team_members", "team_invites", "registrations", "notifications", "fcm_tokens",
+            "users", "contact_info", "vendors", "events", "teams", "team_members", "team_invites", "registrations", "notifications", "fcm_tokens",
             "tournament_matches", "match_result_submissions", "match_disputes", "map_veto_actions", "winners", "provisional_results"}]
         db.metadata.create_all(engine, tables=wanted)
         with engine.begin() as c:
@@ -60,8 +60,8 @@ def world(tmp_path_factory):
                          "INSERT INTO vendors(id,cafe_name,display_name,owner_name) VALUES (1,'Registered Pvt Ltd','One Cafe','o'),(41,'Demo',NULL,'o')"):
                 c.execute(text(stmt))
         with engine.connect() as c:
-            migration = Path(__file__).parent / "fixtures/20261227_esports_organizers.sql"  # copy of hfg-dashboard/sql
-            c.exec_driver_sql(migration.read_text().replace("%", "%%"))
+            for name in ("20261227_esports_organizers", "20261228_host_platform"):  # copies of hfg-dashboard/sql
+                c.exec_driver_sql((Path(__file__).parent / f"fixtures/{name}.sql").read_text().replace("%", "%%"))
             c.commit()
         from models.user import User
         for n in range(1, 40):

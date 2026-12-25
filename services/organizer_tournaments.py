@@ -3,9 +3,12 @@
 Organizers run them in hash-dashboard (hfg-dashboard /api/organizer). Room IDs and passwords leave this service only
 through ``my_play``, for the confirmed team that plays in that room, after the host opened it.
 """
+import os
+
 from sqlalchemy import text
 
 from db.extensions import db
+from services import hash_mail
 
 
 def rows(sql, **params):
@@ -110,16 +113,61 @@ def public_details(event_id):
     }
 
 
-def my_play(event, team, reg, role):
-    """The part of the entry only this team may see: its rooms, its next knockout match and its prize."""
+def _host_site():
+    return os.getenv("ORGANIZER_URL", "https://hash-tournament.vercel.app").rstrip("/")
+
+
+def entry_url(registration_id):
+    """The captain's private page: pay the host, open the passes, dispute and claim a prize."""
+    token = db.session.execute(text("SELECT entry_token FROM registrations WHERE id = :r"), {"r": str(registration_id)}).scalar()
+    return f"{_host_site()}/entry/{token}"
+
+
+def _pass_url(registration_id, user_id):
+    """The player's own pass. hfg-dashboard makes the same rows for players without an account."""
+    db.session.execute(text("""
+        INSERT INTO tournament_passes (registration_id, user_id, name)
+        SELECT :r, u.id, left(COALESCE(NULLIF(u.name, ''), NULLIF(u.game_username, ''), 'Player'), 120) FROM users u WHERE u.id = :u
+        ON CONFLICT (registration_id, user_id) WHERE user_id IS NOT NULL DO NOTHING"""), {"r": str(registration_id), "u": user_id})
+    db.session.commit()
+    token = db.session.execute(text("SELECT token FROM tournament_passes WHERE registration_id = :r AND user_id = :u"),
+                               {"r": str(registration_id), "u": user_id}).scalar()
+    return f"{_host_site()}/pass/{token}" if token else None
+
+
+def send_entry(event, team, reg):
+    """The captain keeps the link to the entry, also without the app."""
+    if not reg.contact_email:
+        return
+    key = "tournament.entry_received"
+    paid, waiting = reg.payment_status == "paid" or not event.registration_fee, reg.status == "pending"
+    template = {
+        "name": "Entry received (tournament)", "category": "transactional", "subject": "{{team}} entered {{tournament}}",
+        "preheader": "{{next}}",
+        "blocks": [{"type": "heading", "text": "{{team}} entered {{tournament}}", "level": 1},
+                   {"type": "text", "text": "{{next}}\n\nKeep this link to yourself. It opens the entry of your team."},
+                   {"type": "button", "label": "Open your entry", "url": "{{url}}"},
+                   {"type": "text", "text": "{{host}} runs this tournament. Hash only provides the platform."}]}
+    hash_mail.send_template(key, [reg.contact_email], {
+        "team": team.team_name, "tournament": event.title, "url": entry_url(reg.id), "host": names([event.organizer_id])[event.organizer_id],
+        "next": ("Pay the entry fee to the host to confirm your place." if not paid else
+                 "The host checks your entry first." if waiting else "Your place is confirmed. Open the passes of your players.")},
+        override=None if hash_mail.load_template(key) else template, background=True)
+
+
+def my_play(event, team, reg, role, user_id):
+    """The part of the entry only this team may see: its links, its rooms, its next knockout match and its prize."""
     out = {"waiting_approval": bool(event.entry_approval and reg.status == "pending"
                                     and not (event.registration_fee and reg.payment_status != "paid")),
            "payment_qr_url": event.qr_code_url if reg.payment_status != "paid" and event.registration_fee else None,
+           "entry_url": entry_url(reg.id) if role == "captain" and reg.status != "canceled" else None, "pass_url": None,
            "rooms": [], "match": None, "prize": None}
     if reg.status != "confirmed":
         return out
     ids = {"e": str(event.id), "t": str(team.id), "r": str(reg.id)}
     playing = event.status not in {"canceled", "completed"}
+    if playing:
+        out["pass_url"] = _pass_url(reg.id, int(user_id))
     for r in rows("""
         SELECT s.name AS stage, s.group_count, l.group_number, l.match_number, l.map_name, l.scheduled_at, se.slot_number,
                l.room_released_at, l.results_at, l.room_id, l.room_password, lr.placement, lr.kills, lr.points

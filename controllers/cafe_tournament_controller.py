@@ -4,6 +4,7 @@ from flask import Blueprint, g, jsonify, request
 from sqlalchemy.exc import IntegrityError
 
 from db.extensions import db
+from models.contactInfo import ContactInfo
 from models.event import Event
 from models.team import Team
 from models.teamMember import TeamMember
@@ -62,7 +63,7 @@ def entry_payload(event, team, user_id):
         "players": [{"user_id": u.id, "name": u.name or u.game_username or "Player", "role": m.role} for m, u in members],
         "guest_players": team.guest_players or [],
         "open_seats": max(0, (event.max_team_size or 1) - len(members)),
-        **(organizer_tournaments.my_play(event, team, reg, role) if event.organizer_id else {}),
+        **(organizer_tournaments.my_play(event, team, reg, role, user_id) if event.organizer_id else {}),
     }}
 
 
@@ -113,9 +114,13 @@ def enter(event_id):
                 raise EntryError("invalid_players", f"A team can have at most {event.max_team_size} players.", 400, "players")
             team = rules.add_team(event, g.auth_user_id, rules.clean_name(body.get("team_name")), guests=guests)
         name = db.session.query(User.name).filter(User.id == g.auth_user_id).scalar()
-        rules.register(event, team, {"contact_name": body.get("contact_name") or name, "contact_phone": body.get("contact_phone")})
+        email = db.session.query(ContactInfo.email).filter_by(parent_id=g.auth_user_id, parent_type="user").scalar() if event.organizer_id else None
+        reg, _ = rules.register(event, team, {"contact_name": body.get("contact_name") or name, "contact_phone": body.get("contact_phone"),
+                                              "contact_email": email})
         created = True
     _commit(event.id, team.id)
+    if created and event.organizer_id:
+        organizer_tournaments.send_entry(event, team, reg)
     return jsonify(entry_payload(event, team, g.auth_user_id)), 201 if created else 200
 
 

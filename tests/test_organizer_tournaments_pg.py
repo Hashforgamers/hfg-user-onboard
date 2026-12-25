@@ -155,3 +155,23 @@ def test_prize_record_and_public_profile(world):
     assert "phone" not in page and "9000000001" not in str(page)
     assert slug in {o["slug"] for o in two("GET", "/organizers")}
     assert two("GET", f"/events/{ev}")["prizes_paid"] == [{**two("GET", f"/events/{ev}")["prizes_paid"][0], "rank": 1, "confirmed": True}]
+
+
+def test_captain_gets_the_entry_link_and_each_player_a_pass(world, monkeypatch):
+    from services import hash_mail
+    sent = []
+    monkeypatch.setattr(hash_mail, "send_template", lambda key, to, context, **k: sent.append((to, context)))
+    oid, _ = organizer(world)
+    ev = cup(world, oid)
+    sql(world, "INSERT INTO contact_info(email,phone,parent_id,parent_type) VALUES ('cap@team.test','9876543210',30,'user')")
+    captain, mate = Player(world, 30), Player(world, 31)
+    entry = captain.enter(ev, "Passers")["entry"]
+    token = sql(world, "SELECT entry_token FROM registrations WHERE id=:r", r=entry["registration_id"])[0][0]
+    assert entry["entry_url"].endswith(f"/entry/{token}") and sent[0][0] == ["cap@team.test"]
+    joined = mate("POST", f"/events/{ev}/entry/join", {"team_id": entry["team_id"]}, 201)["entry"]
+    assert joined["entry_url"] is None and "/pass/" in joined["pass_url"] and joined["pass_url"] != entry["pass_url"]
+    assert mate("GET", f"/events/{ev}/entry")["entry"]["pass_url"] == joined["pass_url"]
+    assert len(sql(world, "SELECT 1 FROM tournament_passes WHERE registration_id=:r", r=entry["registration_id"])) == 2
+    paid = cup(world, oid, registration_fee=50)
+    entry = Player(world, 32).enter(paid, "Payers")["entry"]
+    assert entry["pass_url"] is None and entry["entry_url"] and len(sent) == 1
