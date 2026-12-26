@@ -12,3 +12,15 @@ cryptography
 google-genai
 requests
 cloudinary==1.36.0
+
+gunicorn>=23,<27
+
+# 2.1 cannot connect with the pinned Flask-SQLAlchemy.
+sqlalchemy>=2.0,<2.1
+
+# Request tracing. Loaded only when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+opentelemetry-sdk>=1.41,<2
+opentelemetry-exporter-otlp-proto-http>=1.41,<2
+opentelemetry-instrumentation-flask>=0.62b1,<1
+opentelemetry-instrumentation-requests>=0.62b1,<1
+opentelemetry-instrumentation-sqlalchemy>=0.62b1,<1
