@@ -603,6 +603,8 @@ def _merge_existing_user_by_email(email: str, signup_payload: dict):
 
 @user_blueprint.route("/notify-user", methods=["POST"])
 def notify_user():
+    if not _is_valid_cron_request():
+        return jsonify({"error": "Unauthorized"}), 401
     token = request.json["token"]  # Lookup token in DB ideally
     title = request.json.get("title", "Notification")
     message = request.json.get("message", "You have a new message!")
@@ -2503,29 +2505,32 @@ def get_extra_service(vendor_id):
         categories = ExtraServiceCategory.query.filter_by(
             vendor_id=vendor_id,
             is_active=True
-        ).all()
+        ).order_by(ExtraServiceCategory.id).all()
+
+        # One query for all menu items and one for all images, whatever the size of the menu.
+        menus_by_category = {}
+        for menu in ExtraServiceMenu.query.filter(
+            ExtraServiceMenu.category_id.in_([category.id for category in categories]),
+            ExtraServiceMenu.is_active.is_(True),
+        ).order_by(ExtraServiceMenu.id):
+            menus_by_category.setdefault(menu.category_id, []).append(menu)
+
+        # The primary image, or the first one available.
+        image_urls = {}
+        menu_ids = [menu.id for menus in menus_by_category.values() for menu in menus]
+        for menu_id, url in db.session.query(
+            ExtraServiceMenuImage.menu_id, ExtraServiceMenuImage.image_url
+        ).filter(
+            ExtraServiceMenuImage.menu_id.in_(menu_ids),
+            ExtraServiceMenuImage.is_active.is_(True),
+        ).order_by(ExtraServiceMenuImage.is_primary.desc(), ExtraServiceMenuImage.id):
+            image_urls.setdefault(menu_id, url)
 
         result = []
         for category in categories:
-            # Get active menu items for this category
-            menus = ExtraServiceMenu.query.filter_by(
-                category_id=category.id,
-                is_active=True
-            ).all()
-
-            # Build menu items array with image URLs
             menu_items = []
-            for menu in menus:
-                # Get primary image or first available image
-                image_url = None
-                menu_images = ExtraServiceMenuImage.query.filter_by(
-                    menu_id=menu.id,
-                    is_active=True
-                ).order_by(ExtraServiceMenuImage.is_primary.desc()).all()
-                
-                if menu_images:
-                    image_url = menu_images[0].image_url
-
+            for menu in menus_by_category.get(category.id, []):
+                image_url = image_urls.get(menu.id)
                 menu_items.append({
                     "id": menu.id,
                     "name": menu.name,
@@ -2556,6 +2561,8 @@ def get_extra_service(vendor_id):
 
 @user_blueprint.route("/getAllFCMToken", methods=["GET"])
 def get_all_fcm():
+    if not _is_valid_cron_request():
+        return jsonify({"success": False, "error": "Unauthorized"}), 401
     try:
         # Fetch all tokens with related user data
         tokens = (
@@ -2752,11 +2759,13 @@ def mark_notification_read(notification_id):
 def trigger_demo_notification():
     """
     Demo endpoint to create a notification + trigger FCM with invite-like payload.
-    Auth-free for Postman testing.
+    For testing; needs the cron key (X-Cron-Key).
     Accepts either:
       - user_id (sends to all registered tokens for that user and persists notification), or
       - fcm_token (sends directly to that token), or both.
     """
+    if not _is_valid_cron_request():
+        return jsonify({"message": "Unauthorized"}), 401
     data = request.get_json(silent=True) or {}
     invite_status = (data.get("invite_status") or "pending").strip().lower()
     if invite_status not in {"pending", "accepted", "rejected"}:

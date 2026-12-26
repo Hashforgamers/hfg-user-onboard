@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 # ----------------------------
 API_BASE = os.getenv("API_BASE", "https://hfg-user-onboard.onrender.com/api")
 API_KEY = os.getenv("API_KEY", "")
+# The token list and the push route accept only this key (the same one the server has).
+CRON_HEADERS = {"X-Cron-Key": os.getenv("CRON_JOB_API_KEY", "")}
 NOTIFY_INTERVAL = int(os.getenv("NOTIFY_INTERVAL", "14400"))  # seconds
 
 # ----------------------------
@@ -159,7 +161,7 @@ def run_notification_cycle(force=False):
         return {"success": True, "skipped": True, "reason": "outside_notification_window"}
 
     logger.info("Fetching FCM tokens...")
-    resp = requests.get(f"{API_BASE}/getAllFCMToken", timeout=30)
+    resp = requests.get(f"{API_BASE}/getAllFCMToken", headers=CRON_HEADERS, timeout=30)
     if resp.status_code != 200:
         logger.error("Error fetching tokens: %s", resp.text)
         return {"success": False, "error": resp.text, "status_code": resp.status_code}
@@ -180,7 +182,7 @@ def run_notification_cycle(force=False):
             continue
         payload = {"token": token, "title": notif["title"], "message": notif["message"]}
         try:
-            r = requests.post(f"{API_BASE}/notify-user", json=payload, timeout=15)
+            r = requests.post(f"{API_BASE}/notify-user", json=payload, headers=CRON_HEADERS, timeout=15)
         except requests.RequestException:
             # One slow push must not stop the rest of the list.
             failed += 1
