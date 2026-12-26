@@ -134,4 +134,7 @@ def create_app():
         response.headers["Access-Control-Max-Age"] = "86400"
         return response
 
+    from services.observability import install_observability
+    install_observability(app, "hfg-user-onboard", db)
+
     return app

@@ -159,7 +159,7 @@ def run_notification_cycle(force=False):
         return {"success": True, "skipped": True, "reason": "outside_notification_window"}
 
     logger.info("Fetching FCM tokens...")
-    resp = requests.get(f"{API_BASE}/getAllFCMToken")
+    resp = requests.get(f"{API_BASE}/getAllFCMToken", timeout=30)
     if resp.status_code != 200:
         logger.error("Error fetching tokens: %s", resp.text)
         return {"success": False, "error": resp.text, "status_code": resp.status_code}
@@ -179,7 +179,12 @@ def run_notification_cycle(force=False):
             failed += 1
             continue
         payload = {"token": token, "title": notif["title"], "message": notif["message"]}
-        r = requests.post(f"{API_BASE}/notify-user", json=payload)
+        try:
+            r = requests.post(f"{API_BASE}/notify-user", json=payload, timeout=15)
+        except requests.RequestException:
+            # One slow push must not stop the rest of the list.
+            failed += 1
+            continue
         if 200 <= r.status_code < 300:
             sent += 1
         else:
