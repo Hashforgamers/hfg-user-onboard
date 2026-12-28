@@ -8,6 +8,7 @@ from controllers.cafe_tournament_controller import cafe_tournament_bp
 from controllers.tournament_engine_controller import tournament_engine_bp
 from controllers.community_tournament_controller import community_tournament_bp
 from controllers.web_gateway_controller import web_gateway_bp
+from controllers.live_admin_controller import live_admin_bp
 from db.extensions import db, migrate, mail
 from .config import Config
 from services.firebase_service import init_firebase
@@ -51,6 +52,8 @@ def create_app():
     app.register_blueprint(community_tournament_bp)
     # Signed server-to-server login for the website gateway (hfg-new-landing-page).
     app.register_blueprint(web_gateway_bp, url_prefix='/api')
+    # Hash Live moderation for the super admin console (called by hfg-onboard).
+    app.register_blueprint(live_admin_bp, url_prefix='/api')
 
     # Public demo (demo.hashforgamers.com): demo tokens are read-only and the
     # demo cafes are hidden from the Hash app's cafe extras and reviews.
